@@ -1,5 +1,6 @@
-# Transit Detect AI - Verified Dependencies (Phase 7)
-# Installed inside .venv (Python 3.11.9, Windows 64-bit, CPU PyTorch + ONNX + RapidOCR + pyttsx3 + Streamlit)
+# Transit Detect AI - Verified Dependencies (Phases 0-10)
+# Tested on Windows 11 (Python 3.11.9, CPU PyTorch + ONNX Runtime + RapidOCR + pyttsx3 + Streamlit)
+# Windows-only SAPI5 COM packages use sys_platform == "win32" markers for Linux / Streamlit Cloud compatibility.
 --extra-index-url https://download.pytorch.org/whl/cpu
 altair==6.4.0
 anyio==4.16.0
@@ -8,9 +9,9 @@ certifi==2026.11.20
 charset-normalizer==3.5.3
 click==8.5.1
 colorama==0.4.6
-comtypes==1.5.0
+comtypes==1.5.0; sys_platform == "win32"
 contourpy==1.3.3
-cycler==1.2.1
+cycler==0.12.1
 filelock==4.2.4
 flatbuffers==26.12.11
 fonttools==4.69.1
@@ -47,13 +48,13 @@ pyclipper==1.4.0
 pydeck==0.9.4
 Pygments==2.21.0
 pyparsing==3.3.3
-pypiwin32==223
+pypiwin32==223; sys_platform == "win32"
 pytest==9.2.0
 python-dateutil==4.0.0
 python-multipart==0.0.34
 pyttsx3==2.99
 pytz==2026.6
-pywin32==312
+pywin32==312; sys_platform == "win32"
 PyYAML==6.0.5
 rapidocr-onnxruntime==1.4.4
 referencing==0.37.0
