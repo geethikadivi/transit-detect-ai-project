@@ -1,0 +1,53 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Environment variables & secrets
+.env
+.env.local
+.streamlit/secrets.toml
+
+# Local data, SQLite databases, logs & raw media (privacy rule)
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.csv
+*.mp4
+*.webm
+*.avi
+*.mkv
+*.mov
+*.jpg
+*.jpeg
+*.png
+
+# Model weights (large binary files)
+models/*.pt
+models/*.onnx
+models/*.engine
+models/*.pdiparams
+models/*.pdmodel
+*.pt
+
+# IDE / OS / temporary metadata
+.vscode/
+.idea/
+scratch/
+*.tmp
+*.bak
+Thumbs.db
+.DS_Store

@@ -1,0 +1,54 @@
+name: Transit Detect AI CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-windows-python311:
+    name: Windows Python 3.11.9 Lint & Test
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11.9
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11.9"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        shell: cmd
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Verify dependency compatibility
+        shell: cmd
+        run: python -m pip check
+
+      - name: Check Python syntax (py_compile)
+        shell: cmd
+        run: |
+          python -c "import pathlib, py_compile; files = [pathlib.Path('app.py'), pathlib.Path('config.py'), pathlib.Path('main.py'), *sorted(pathlib.Path('src').glob('*.py')), *sorted(pathlib.Path('tests').glob('*.py'))]; [py_compile.compile(str(f), doraise=True) for f in files]; print(f'Compiled {len(files)} Python files cleanly.')"
+
+      - name: Run automated test suite
+        shell: cmd
+        env:
+          STREAMLIT_SERVER_HEADLESS: "true"
+          YOLO_OFFLINE: "true"
+          YOLO_CONFIG_DIR: ${{ runner.temp }}\ultralytics
+        run: python -m pytest -v -W default
