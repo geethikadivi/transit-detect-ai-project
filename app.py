@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import gc
 import os
 from pathlib import Path
 import tempfile
 import time
+import uuid
 
 import cv2
 import numpy as np
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 from config import load_config
 from src.audio import AudioAnnouncer
@@ -22,6 +25,16 @@ from src.camera import (
     redact_source_credentials,
     resize_frame_to_fit,
     validate_camera_source,
+)
+from src.cloud_utils import (
+    CLOUD_MAX_VIDEO_FRAMES,
+    ModelDownloadError,
+    build_browser_tts_script,
+    configure_cloud_runtime_env,
+    ensure_model_weights,
+    get_visitor_db_path,
+    is_cloud_environment,
+    validate_uploaded_video_limits,
 )
 from src.dashboard_utils import (
     FrameAnalysisResult,
@@ -134,6 +147,12 @@ def _inject_custom_styles() -> None:
 
 
 @st.cache_resource(show_spinner=False)
+def get_resolved_model_path(preferred_path: str, model_key: str) -> str:
+    """Resolve local weights or download and SHA256-verify from trusted sources once."""
+    return str(ensure_model_weights(Path(preferred_path), model_key=model_key))
+
+
+@st.cache_resource(show_spinner=False)
 def get_bus_detector(model_path: str, conf: float, device: str, imgsz: int) -> BusDetector:
     """Load and cache the YOLOv8n bus detector across Streamlit reruns."""
     detector = BusDetector(
@@ -168,7 +187,7 @@ def get_ocr_engine(conf: float, min_width: int) -> PlateOcrEngine:
 
 @st.cache_resource(show_spinner=False)
 def get_shared_audio_announcer() -> AudioAnnouncer:
-    """Create exactly one background pyttsx3 worker thread for the app."""
+    """Create exactly one background pyttsx3 worker thread for local Windows runs."""
     cfg = load_config()
     announcer = AudioAnnouncer(
         rate=cfg.audio_rate,
@@ -184,15 +203,21 @@ def _load_models(
     plate_conf: float,
     ocr_conf: float,
 ) -> tuple[BusDetector, PlateDetector, PlateOcrEngine]:
-    """Load cached AI models with live threshold updates."""
+    """Ensure weights exist cleanly and load cached AI models with live thresholds."""
     cfg = load_config()
+    resolved_bus = get_resolved_model_path(str(cfg.bus_model_path), "yolov8n.pt")
+    resolved_plate = get_resolved_model_path(
+        str(cfg.plate_model_path),
+        "yolo-v9-t-384-license-plates-end2end.onnx",
+    )
+
     bus_det = get_bus_detector(
-        str(cfg.bus_model_path), bus_conf, cfg.inference_device, cfg.inference_imgsz
+        resolved_bus, bus_conf, cfg.inference_device, cfg.inference_imgsz
     )
     bus_det.confidence_threshold = bus_conf
 
     plate_det = get_plate_detector(
-        str(cfg.plate_model_path), plate_conf, cfg.plate_input_size
+        resolved_plate, plate_conf, cfg.plate_input_size
     )
     plate_det.confidence_threshold = plate_conf
 
@@ -206,15 +231,34 @@ def _sync_audio_worker(
     muted: bool,
     rate: int,
     volume: float,
+    cloud_mode: bool = False,
 ) -> AudioAnnouncer | None:
-    """Return the singleton AudioAnnouncer updated to current UI settings."""
-    if not enabled:
+    """Return local pyttsx3 worker on Windows desktop, or None in browser-TTS cloud mode."""
+    if not enabled or cloud_mode:
         return None
     announcer = get_shared_audio_announcer()
     announcer.rate = int(rate)
     announcer.volume = float(volume)
     announcer.set_muted(muted)
     return announcer
+
+
+def _trigger_browser_tts(
+    plates: list[str],
+    audio_enabled: bool,
+    audio_muted: bool,
+    voice_rate: int,
+    voice_volume: float,
+    cloud_mode: bool,
+    announcer: AudioAnnouncer | None,
+) -> None:
+    """Speak validated registrations via Web Speech API when in cloud or fallback mode."""
+    if not plates or not audio_enabled or audio_muted:
+        return
+    if cloud_mode or announcer is None or not announcer.is_available:
+        script = build_browser_tts_script(plates, rate_wpm=voice_rate, volume=voice_volume)
+        if script:
+            components.html(script, height=0)
 
 
 def _init_session_state() -> None:
@@ -230,6 +274,8 @@ def _init_session_state() -> None:
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
+    if "visitor_session_id" not in st.session_state:
+        st.session_state["visitor_session_id"] = uuid.uuid4().hex[:12]
 
 
 def _release_active_camera() -> None:
@@ -329,9 +375,14 @@ def _render_perf_metrics(snapshot: PerformanceSnapshot | None) -> None:
     m4.metric("OCR Inference (avg)", f"{snapshot.avg_ocr_inference_ms:.1f} ms")
 
 
-def _render_overview_page(db: DetectionDatabase) -> None:
+def _render_overview_page(db: DetectionDatabase, cloud_mode: bool = False) -> None:
     """Page 1: Dashboard overview KPIs from real SQLite records."""
     st.subheader("System Overview")
+    if cloud_mode:
+        st.info(
+            "**Cloud Demo Mode Active:** Models download once on first inference and are cached in RAM. "
+            "Detection history is stored in an isolated, ephemeral per-visitor SQLite session — export CSV to keep your results."
+        )
     records = db.list_detections(limit=10000)
     metrics = compute_overview_metrics(records)
 
@@ -357,16 +408,21 @@ def _render_overview_page(db: DetectionDatabase) -> None:
         if recent:
             st.dataframe(_records_to_dataframe(recent), use_container_width=True, hide_index=True)
         else:
-            st.info("No detections recorded yet in `data/transit_detect.db`. Run Live Detection or Upload Media to record verified bus detections.")
+            st.info(
+                "No detections recorded yet in this session. Use **Upload Media** or **Live Detection (Browser Camera Snapshot)** to test real bus and plate recognition."
+                if cloud_mode
+                else "No detections recorded yet in `data/transit_detect.db`. Run Live Detection or Upload Media to record verified bus detections."
+            )
 
     with col_right:
         st.markdown("#### Source Breakdown & Privacy")
+        db_label = "Isolated ephemeral session DB" if cloud_mode else f"`{db.db_path}`"
         st.markdown(
             f"""
             - **Live Camera Records:** `{metrics.live_detections}`
             - **Uploaded Media Records:** `{metrics.uploaded_detections}`
             - **Other / CLI Sample Records:** `{metrics.total_detections - metrics.live_detections - metrics.uploaded_detections}`
-            - **Database File:** `{db.db_path}`
+            - **Database Scope:** {db_label}
             - **Raw Frame Saving:** `Disabled (privacy default)`
             """
         )
@@ -384,34 +440,122 @@ def _render_live_page(
     audio_muted: bool,
     voice_rate: int,
     voice_volume: float,
+    cloud_mode: bool = False,
 ) -> None:
-    """Page 2: Non-freezing live camera detection with safe Start/Stop cleanup."""
+    """Page 2: Non-freezing live / browser camera detection with safe cleanup."""
     st.markdown(
         '<h3>Live Camera Detection <span class="td-badge-live">LIVE FEED</span></h3>',
         unsafe_allow_html=True,
     )
     st.caption(
-        "Supports laptop webcam, external USB cameras, authorized RTSP/HTTP IP streams, and local video files with YOLOv8n -> YOLOv9 ONNX -> RapidOCR -> cooldown -> pyttsx3 -> SQLite."
+        "Supports browser camera snapshots (`st.camera_input`), laptop/USB webcams (local desktop), authorized RTSP/HTTP streams, and video files."
     )
 
-    source_mode = st.selectbox(
-        "Video Source Type",
-        options=[
+    source_options = (
+        [
+            "Browser Camera Snapshot (Web)",
+            "Authorized IP Stream (RTSP / HTTP)",
+            "Local Video File",
             "Laptop Webcam (Index 0)",
+            "External USB Camera",
+        ]
+        if cloud_mode
+        else [
+            "Laptop Webcam (Index 0)",
+            "Browser Camera Snapshot (Web)",
             "External USB Camera",
             "Authorized IP Stream (RTSP / HTTP)",
             "Local Video File",
-        ],
+        ]
     )
+    source_mode = st.selectbox("Video Source Type", options=source_options)
+
+    if source_mode == "Browser Camera Snapshot (Web)":
+        save_browser_db = st.checkbox("Save validated snapshot plates to session history", value=True)
+        captured = st.camera_input("Capture approaching bus image from your browser camera")
+        if captured is None:
+            st.info("Grant browser camera permission and click **Take Photo** to run real bus & plate recognition.")
+            return
+
+        try:
+            raw_bytes = np.frombuffer(captured.getvalue(), dtype=np.uint8)
+            frame = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR) if raw_bytes.size > 0 else None
+        except Exception:
+            frame = None
+        if frame is None or frame.size == 0:
+            st.error("Unable to decode the captured browser camera image.")
+            return
+
+        try:
+            with st.spinner("Loading AI models (downloaded once & cached) and running inference..."):
+                bus_det, plate_det, ocr_eng = _load_models(bus_conf, plate_conf, ocr_conf)
+                announcer = _sync_audio_worker(
+                    audio_enabled, audio_muted, voice_rate, voice_volume, cloud_mode=cloud_mode
+                )
+                audio_label = (
+                    "OFF"
+                    if not audio_enabled
+                    else ("MUTED" if audio_muted else ("BROWSER ON" if cloud_mode else "ON"))
+                )
+                tracker = PlateConfirmationTracker(required_confirmations=1, window_size=1)
+                dedup = DuplicateDetectionFilter(cooldown_seconds=cooldown_sec)
+                monitor = PerformanceMonitor()
+                result = analyze_frame_with_pipeline(
+                    frame=frame,
+                    bus_detector=bus_det,
+                    plate_detector=plate_det,
+                    ocr_engine=ocr_eng,
+                    tracker=tracker,
+                    monitor=monitor,
+                    source_label="live:browser_camera",
+                    dedup_filter=dedup,
+                    announcer=announcer,
+                    database=db if save_browser_db else None,
+                    cooldown_seconds=cooldown_sec,
+                    is_single_image=True,
+                    audio_status=audio_label,
+                )
+        except (ModelDownloadError, BusDetectorError, PlateDetectorError, OcrEngineError, ValueError) as exc:
+            st.error(f"Model or inference unavailable: {exc}")
+            return
+
+        st.session_state["last_snapshot"] = result.snapshot
+        st.session_state["last_session_origin"] = "Live Camera (Browser)"
+        disp_bgr = resize_frame_to_fit(result.annotated_bgr, 960, 540)
+        st.image(cv2.cvtColor(disp_bgr, cv2.COLOR_BGR2RGB), channels="RGB", use_container_width=True)
+        _render_perf_metrics(result.snapshot)
+        _render_frame_detections(result, is_single_image=True)
+        _trigger_browser_tts(
+            result.newly_accepted_plates,
+            audio_enabled,
+            audio_muted,
+            voice_rate,
+            voice_volume,
+            cloud_mode,
+            announcer,
+        )
+        if result.newly_accepted_plates:
+            st.success(f"Validated & announced: {', '.join(result.newly_accepted_plates)}")
+        gc.collect()
+        return
 
     camera_source: str = "0"
     source_tag: str = "live:0"
     stream_authorized: bool = True
 
     if source_mode == "Laptop Webcam (Index 0)":
+        if cloud_mode:
+            st.warning(
+                "Hardware webcam index `0` accesses devices attached to the remote server, not your browser. "
+                "Use **Browser Camera Snapshot (Web)** above or **Upload Media** on Streamlit Cloud."
+            )
         camera_source = "0"
         source_tag = "live:0"
     elif source_mode == "External USB Camera":
+        if cloud_mode:
+            st.warning(
+                "USB camera indices are only available when running Transit Detect AI locally on Windows."
+            )
         u1, u2 = st.columns([2, 1])
         usb_idx = u1.number_input("USB Camera Index", min_value=0, max_value=10, value=1, step=1)
         if u2.button("Scan Indices (0-3)", use_container_width=True):
@@ -481,10 +625,12 @@ def _render_live_page(
     _release_active_camera()
 
     try:
-        with st.spinner("Loading AI models (cached after first load)..."):
+        with st.spinner("Loading AI models (downloaded once & cached)..."):
             bus_det, plate_det, ocr_eng = _load_models(bus_conf, plate_conf, ocr_conf)
-            announcer = _sync_audio_worker(audio_enabled, audio_muted, voice_rate, voice_volume)
-    except (BusDetectorError, PlateDetectorError, OcrEngineError, ValueError) as exc:
+            announcer = _sync_audio_worker(
+                audio_enabled, audio_muted, voice_rate, voice_volume, cloud_mode=cloud_mode
+            )
+    except (ModelDownloadError, BusDetectorError, PlateDetectorError, OcrEngineError, ValueError) as exc:
         st.session_state["live_running"] = False
         st.error(f"Model initialization failed: {exc}")
         return
@@ -501,14 +647,19 @@ def _render_live_page(
 
     audio_label = (
         "OFF"
-        if announcer is None
-        else ("MUTED" if announcer.muted else ("ON" if announcer.is_available else "UNAVAILABLE"))
+        if not audio_enabled
+        else (
+            "MUTED"
+            if audio_muted
+            else ("BROWSER ON" if cloud_mode else ("ON" if (announcer and announcer.is_available) else "BROWSER/OFF"))
+        )
     )
 
     frame_placeholder = st.empty()
     metrics_placeholder = st.empty()
     table_placeholder = st.empty()
     status_placeholder = st.empty()
+    tts_placeholder = st.empty()
 
     cam = CameraCapture(source=camera_source)
     try:
@@ -569,6 +720,13 @@ def _render_live_page(
                     status_placeholder.success(
                         f"Confirmed & processed: {', '.join(last_result.newly_accepted_plates)}"
                     )
+                    if audio_enabled and not audio_muted and (cloud_mode or announcer is None or not announcer.is_available):
+                        script = build_browser_tts_script(
+                            last_result.newly_accepted_plates, rate_wpm=voice_rate, volume=voice_volume
+                        )
+                        if script:
+                            with tts_placeholder.container():
+                                components.html(script, height=0)
 
             time.sleep(0.01)
     except CameraError as exc:
@@ -579,6 +737,7 @@ def _render_live_page(
         cam.release()
         st.session_state["active_camera"] = None
         st.session_state["live_running"] = False
+        gc.collect()
 
 
 def _render_upload_page(
@@ -593,6 +752,7 @@ def _render_upload_page(
     audio_muted: bool,
     voice_rate: int,
     voice_volume: float,
+    cloud_mode: bool = False,
 ) -> None:
     """Page 3: Image and video upload testing clearly marked as Uploaded Media."""
     st.markdown(
@@ -609,7 +769,7 @@ def _render_upload_page(
     )
     save_uploads = st.checkbox(
         "Save validated plates from uploaded media to SQLite (tagged as upload:<filename>)",
-        value=False,
+        value=cloud_mode,
     )
 
     if uploaded is None:
@@ -617,7 +777,7 @@ def _render_upload_page(
         return
 
     suffix = Path(uploaded.name).suffix.lower()
-    source_tag = f"upload:{uploaded.name}"
+    source_tag = f"upload:{Path(uploaded.name).name}"
 
     if suffix in IMAGE_SUFFIXES:
         try:
@@ -631,18 +791,18 @@ def _render_upload_page(
 
         if st.button("Run Detection on Uploaded Image", type="primary"):
             try:
-                with st.spinner("Running bus, plate, and OCR inference on CPU..."):
+                with st.spinner("Loading AI models & running bus, plate, and OCR inference on CPU..."):
                     bus_det, plate_det, ocr_eng = _load_models(bus_conf, plate_conf, ocr_conf)
                     announcer = _sync_audio_worker(
-                        audio_enabled, audio_muted, voice_rate, voice_volume
+                        audio_enabled, audio_muted, voice_rate, voice_volume, cloud_mode=cloud_mode
                     )
                     tracker = PlateConfirmationTracker(required_confirmations=1, window_size=1)
                     dedup = DuplicateDetectionFilter(cooldown_seconds=cooldown_sec)
                     monitor = PerformanceMonitor()
                     audio_label = (
                         "OFF"
-                        if announcer is None
-                        else ("MUTED" if announcer.muted else "ON")
+                        if not audio_enabled
+                        else ("MUTED" if audio_muted else ("BROWSER ON" if cloud_mode else "ON"))
                     )
                     result = analyze_frame_with_pipeline(
                         frame=frame,
@@ -659,7 +819,7 @@ def _render_upload_page(
                         is_single_image=True,
                         audio_status=audio_label,
                     )
-            except (BusDetectorError, PlateDetectorError, OcrEngineError, ValueError) as exc:
+            except (ModelDownloadError, BusDetectorError, PlateDetectorError, OcrEngineError, ValueError) as exc:
                 st.error(f"Detection failed: {exc}")
                 return
 
@@ -670,11 +830,31 @@ def _render_upload_page(
             st.image(rgb, caption=f"Uploaded Media: {uploaded.name}", channels="RGB", use_container_width=True)
             _render_perf_metrics(result.snapshot)
             _render_frame_detections(result, is_single_image=True)
+            _trigger_browser_tts(
+                result.newly_accepted_plates,
+                audio_enabled,
+                audio_muted,
+                voice_rate,
+                voice_volume,
+                cloud_mode,
+                announcer,
+            )
             if save_uploads and result.saved_record_ids:
                 st.success(f"Saved {len(result.saved_record_ids)} validated record(s) to SQLite tagged `{source_tag}`.")
+            gc.collect()
         return
 
     if suffix in VIDEO_SUFFIXES:
+        raw_video_bytes = uploaded.getvalue()
+        allowed, limit_msg = validate_uploaded_video_limits(len(raw_video_bytes), cloud_mode=cloud_mode)
+        if not allowed:
+            st.error(limit_msg)
+            return
+        if cloud_mode:
+            st.caption(
+                f"Cloud Demo resource cap: processes up to `{CLOUD_MAX_VIDEO_FRAMES}` frames per clip (`frame_skip` recommended >= 2 for smoother throughput)."
+            )
+
         col_run, col_stop = st.columns(2)
         start_vid = col_run.button("Start Video Analysis", type="primary", use_container_width=True)
         stop_vid = col_stop.button("Stop Video Analysis", use_container_width=True)
@@ -686,13 +866,13 @@ def _render_upload_page(
             tmp_path: Path | None = None
             try:
                 with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                    tmp.write(uploaded.getvalue())
+                    tmp.write(raw_video_bytes)
                     tmp_path = Path(tmp.name)
 
                 with st.spinner("Loading AI models and opening uploaded video..."):
                     bus_det, plate_det, ocr_eng = _load_models(bus_conf, plate_conf, ocr_conf)
                     announcer = _sync_audio_worker(
-                        audio_enabled, audio_muted, voice_rate, voice_volume
+                        audio_enabled, audio_muted, voice_rate, voice_volume, cloud_mode=cloud_mode
                     )
                     cfg = load_config()
                     tracker = PlateConfirmationTracker(
@@ -705,19 +885,25 @@ def _render_upload_page(
                     confirmed_history: set[str] = set()
                     audio_label = (
                         "OFF"
-                        if announcer is None
-                        else ("MUTED" if announcer.muted else "ON")
+                        if not audio_enabled
+                        else ("MUTED" if audio_muted else ("BROWSER ON" if cloud_mode else "ON"))
                     )
 
                 frame_slot = st.empty()
                 metrics_slot = st.empty()
                 table_slot = st.empty()
+                tts_slot = st.empty()
                 step = max(1, int(frame_skip))
                 frame_idx = 0
                 last_result: FrameAnalysisResult | None = None
 
                 with CameraCapture(source=str(tmp_path)) as vid:
                     while st.session_state.get("upload_video_running", False):
+                        if cloud_mode and frame_idx >= CLOUD_MAX_VIDEO_FRAMES:
+                            st.info(
+                                f"Reached cloud demo clip limit ({CLOUD_MAX_VIDEO_FRAMES} frames). Run locally to process unlimited video length."
+                            )
+                            break
                         frame = vid.read_frame(allow_eof=True)
                         if frame is None:
                             if frame_idx == 0:
@@ -760,8 +946,22 @@ def _render_upload_page(
                                 _render_perf_metrics(last_result.snapshot)
                             with table_slot.container():
                                 _render_frame_detections(last_result, is_single_image=False)
+                            if (
+                                last_result.newly_accepted_plates
+                                and audio_enabled
+                                and not audio_muted
+                                and (cloud_mode or announcer is None or not announcer.is_available)
+                            ):
+                                script = build_browser_tts_script(
+                                    last_result.newly_accepted_plates,
+                                    rate_wpm=voice_rate,
+                                    volume=voice_volume,
+                                )
+                                if script:
+                                    with tts_slot.container():
+                                        components.html(script, height=0)
                         time.sleep(0.01)
-            except (CameraError, BusDetectorError, PlateDetectorError, OcrEngineError, ValueError) as exc:
+            except (CameraError, ModelDownloadError, BusDetectorError, PlateDetectorError, OcrEngineError, ValueError) as exc:
                 st.error(f"Uploaded video error: {exc}")
             finally:
                 st.session_state["upload_video_running"] = False
@@ -770,11 +970,16 @@ def _render_upload_page(
                         os.unlink(tmp_path)
                     except OSError:
                         pass
+                gc.collect()
 
 
-def _render_history_page(db: DetectionDatabase) -> None:
+def _render_history_page(db: DetectionDatabase, cloud_mode: bool = False) -> None:
     """Page 4: SQLite detection history search, date filter, delete, and CSV export."""
-    st.subheader("Detection History (Local SQLite)")
+    st.subheader("Detection History (Session SQLite)" if cloud_mode else "Detection History (Local SQLite)")
+    if cloud_mode:
+        st.caption(
+            "History is isolated to your current browser session in ephemeral storage and resets when the container restarts. Export CSV to keep a permanent copy."
+        )
 
     f1, f2, f3, f4 = st.columns([2, 1, 1, 1])
     search_text = f1.text_input("Search Registration Number", placeholder="e.g. KA01")
@@ -835,6 +1040,12 @@ def _render_history_page(db: DetectionDatabase) -> None:
         removed = db.delete_older_than(days=cfg.db_retention_days)
         st.success(f"Removed {removed} expired record(s) older than {cfg.db_retention_days} days.")
         st.rerun()
+
+    if cloud_mode:
+        if st.button("Reset My Session History", use_container_width=False):
+            deleted = db.clear_all()
+            st.success(f"Cleared {deleted} record(s) from your current session database.")
+            st.rerun()
 
 
 def _render_analytics_page(db: DetectionDatabase) -> None:
@@ -897,8 +1108,8 @@ def _render_about_page() -> None:
         2. **Bus Detection (`src/detector.py`):** Runs **Ultralytics YOLOv8n** (COCO class `5` = `bus`) on CPU to isolate bus regions and ignore unrelated vehicles.
         3. **Number Plate Localization (`src/plate_detector.py`):** Runs **YOLOv9-Tiny ONNX** (`onnxruntime` CPU) strictly inside detected bus bounding boxes.
         4. **OCR & Indian Format Validation (`src/ocr_engine.py`, `src/validator.py`):** Upscales and CLAHE-enhances plate crops, extracts text via **RapidOCR (PP-OCRv4 ONNX)**, normalizes without guessing characters, validates Indian state/UT & BH patterns, and confirms across multiple video frames.
-        5. **Duplicate Cooldown & Offline Audio (`src/duplicate_filter.py`, `src/audio.py`):** Suppresses duplicate alerts within a configurable cooldown window and speaks confirmed plates individually (`"Bus K A 0 1 F A 1 7 6 2"`) via a background **pyttsx3** SAPI5 worker thread.
-        6. **Local SQLite History (`src/database.py`):** Stores confirmed metadata locally in `data/transit_detect.db` using parameterized SQL without saving raw frames or plate crops by default.
+        5. **Duplicate Cooldown & Offline / Browser Audio (`src/duplicate_filter.py`, `src/audio.py`, `src/cloud_utils.py`):** Suppresses duplicate alerts within a configurable cooldown window and speaks confirmed plates individually (`"Bus K A 0 1 F A 1 7 6 2"`) via a background **pyttsx3** SAPI5 worker on Windows or the browser **Web Speech API** in cloud mode.
+        6. **SQLite History & Cloud Isolation (`src/database.py`, `src/cloud_utils.py`):** Stores confirmed metadata locally in `data/transit_detect.db` (or in an isolated, ephemeral per-visitor session DB on Streamlit Community Cloud) using parameterized SQL without saving raw frames or plate crops by default.
 
         ### Privacy & Licensing Notes
         - **Privacy:** No facial recognition, no cloud uploads, and no raw video frame saving by default.
@@ -909,17 +1120,28 @@ def _render_about_page() -> None:
 
 def main() -> None:
     """Render the Transit Detect AI Streamlit dashboard."""
+    configure_cloud_runtime_env()
     _init_session_state()
     _inject_custom_styles()
     cfg = load_config()
-    db = DetectionDatabase(cfg.db_path)
-    db.initialize()
+    cloud_mode = is_cloud_environment()
+    db_path = get_visitor_db_path(
+        session_id=str(st.session_state["visitor_session_id"]),
+        configured_db_path=cfg.db_path,
+        cloud_mode=cloud_mode,
+    )
+    try:
+        db = DetectionDatabase(db_path)
+        db.initialize()
+    except DatabaseError as exc:
+        st.error(f"Database initialization failed ({db_path}): {exc}")
+        return
 
     st.markdown(
         """
         <div class="td-hero">
             <p class="td-hero-title">Transit Detect <span class="td-accent">AI</span></p>
-            <p class="td-hero-sub">Real-Time Bus Detection, Indian Number Plate OCR, Offline Audio Announcements &amp; SQLite Analytics</p>
+            <p class="td-hero-sub">Real-Time Bus Detection, Indian Number Plate OCR, Offline/Browser Audio &amp; SQLite Analytics</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -927,6 +1149,8 @@ def main() -> None:
 
     with st.sidebar:
         st.markdown("## Navigation")
+        if cloud_mode:
+            st.caption("🌐 **Cloud Demo Mode** (isolated visitor session & browser TTS)")
         page = st.radio(
             "Select View",
             options=[
@@ -967,7 +1191,7 @@ def main() -> None:
         frame_skip = st.slider("Frame Skip (every N)", 1, 5, int(cfg.frame_skip), 1)
 
     if page == "Overview":
-        _render_overview_page(db)
+        _render_overview_page(db, cloud_mode=cloud_mode)
     elif page == "Live Detection":
         _render_live_page(
             db=db,
@@ -981,6 +1205,7 @@ def main() -> None:
             audio_muted=audio_muted,
             voice_rate=voice_rate,
             voice_volume=voice_volume,
+            cloud_mode=cloud_mode,
         )
     elif page == "Upload Media":
         _render_upload_page(
@@ -995,9 +1220,10 @@ def main() -> None:
             audio_muted=audio_muted,
             voice_rate=voice_rate,
             voice_volume=voice_volume,
+            cloud_mode=cloud_mode,
         )
     elif page == "Detection History":
-        _render_history_page(db)
+        _render_history_page(db, cloud_mode=cloud_mode)
     elif page == "Analytics & Performance":
         _render_analytics_page(db)
     else:

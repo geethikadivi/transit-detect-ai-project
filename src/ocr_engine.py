@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, replace
 import time
 from typing import Any, Callable, Sequence
@@ -251,7 +252,7 @@ class PlateOcrEngine:
                 use_cls=False,
                 det_limit_side_len=320,
                 det_limit_type="min",
-                intra_op_num_threads=4,
+                intra_op_num_threads=min(4, max(1, os.cpu_count() or 2)),
                 inter_op_num_threads=1,
             )
             self._ocr_runner = lambda img: engine(img, use_cls=False)

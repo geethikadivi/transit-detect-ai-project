@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -277,7 +278,7 @@ class PlateDetector:
             )
             sess_options = ort.SessionOptions()
             sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            sess_options.intra_op_num_threads = 4
+            sess_options.intra_op_num_threads = min(4, max(1, os.cpu_count() or 2))
             sess_options.inter_op_num_threads = 1
             session = ort.InferenceSession(
                 str(self.model_path),

@@ -76,8 +76,9 @@ class BusDetector:
             import torch
             from ultralytics import YOLO
 
-            # Limit PyTorch intra-op threads to avoid oversubscribing Intel hybrid P/E cores.
-            target_threads = min(6, max(2, (os.cpu_count() or 4) // 2))
+            # Limit PyTorch intra-op threads to match container / hybrid CPU cores safely.
+            cpu_total = os.cpu_count() or 2
+            target_threads = min(6, max(1, cpu_total // 2))
             if torch.get_num_threads() > target_threads:
                 torch.set_num_threads(target_threads)
 

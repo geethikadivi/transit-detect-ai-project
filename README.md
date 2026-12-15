@@ -7,10 +7,23 @@
 ![YOLOv8](https://img.shields.io/badge/YOLOv8n-CPU%20Inference-00D4FF)
 ![ONNX Runtime](https://img.shields.io/badge/ONNX%20Runtime-1.32.0%20CPU-005CED)
 ![Streamlit](https://img.shields.io/badge/Streamlit-1.68.0-FF4B4B?logo=streamlit&logoColor=white)
-![Tests](https://img.shields.io/badge/Pytest-85%20Passed-22C55E)
-![CI](https://img.shields.io/badge/GitHub%20Actions-Windows%20CI-2088FF?logo=githubactions&logoColor=white)
+![Tests](https://img.shields.io/badge/Pytest-92%20Passed-22C55E)
+![CI](https://img.shields.io/badge/GitHub%20Actions-Windows%20%26%20Linux%20CI-2088FF?logo=githubactions&logoColor=white)
+![Streamlit Cloud](https://img.shields.io/badge/Streamlit%20Cloud-Ready-FF4B4B?logo=streamlit&logoColor=white)
 
-> **Status & Scope:** All 10 development phases have been implemented and verified locally on Windows 11 CPU (Intel Core Ultra 7 155H, no CUDA). Live laptop webcam, still Indian bus photos, recorded videos, offline Windows SAPI5 audio, SQLite persistence, and the Streamlit dashboard have been verified locally. External USB cameras, physical IP camera streams, and live roadside bus-stop field deployments have **not** been physically tested due to hardware unavailability.
+---
+
+## Live Demo
+
+- **Interactive Demo URL:** *Pending your Streamlit Community Cloud deployment (`https://<your-app-name>.streamlit.app`)*
+- **What works in the live cloud demo:**
+  - Interactive Navy/Cyan/White 6-page dashboard (`Overview`, `Live Detection`, `Upload Media`, `Detection History`, `Analytics & Performance`, `About & Workflow`).
+  - Automatic SHA256-verified download & `@st.cache_resource` RAM caching of `yolov8n.pt` and `yolo-v9-t-384-license-plates-end2end.onnx` on first use.
+  - Real CPU bus detection, plate localization, and Indian plate OCR on uploaded images, short uploaded videos (up to `35 MB` / `300` frames in Cloud mode), and **Browser Camera Snapshots** (`st.camera_input`).
+  - **Browser Web Speech API** voice announcements (`window.speechSynthesis`) when audio is enabled & unmuted.
+  - **Isolated per-visitor SQLite sessions** (ephemeral temporary storage so visitors never see each other's detections or private data).
+
+> **Status & Scope:** All 10 development phases and cloud deployment readiness have been implemented and verified locally on Windows 11 CPU (Intel Core Ultra 7 155H, no CUDA). External USB cameras, physical IP camera streams, and live roadside bus-stop field deployments have **not** been physically tested due to hardware unavailability.
 
 ---
 
@@ -37,8 +50,8 @@ Transit Detect AI addresses these challenges locally on CPU using a modular, pri
 - **CPU-Optimized Bus Detection (`src/detector.py`):** Detects COCO `bus` (`class_id=5`) with Ultralytics `yolov8n.pt`, bounded PyTorch CPU threads, and pre-downscaling (`> 1280px`) exclusively for bus inference while keeping full-resolution crops for downstream plate detection and OCR.
 - **Multi-Scale & Yellow Commercial Plate Fallback (`src/plate_detector.py`):** Runs fast single-pass `yolo-v9-t-384-license-plates-end2end.onnx` inference inside each bus ROI first, then triggers overlapping lower-band tiling, compact HSV yellow candidate crops verified strictly by ONNX, LAB CLAHE enhancement, and IoU NMS only when primary detection returns empty.
 - **Adaptive Multi-Pass OCR & Evidence-Gated Indian Validation (`src/ocr_engine.py`, `src/validator.py`):** Uses `rapidocr-onnxruntime` (PaddleOCR PP-OCRv4 ONNX) with spatial ROI caching (`PlateOcrCache`), aspect/deskew/sharpening/contrast retries for two-line foreshortened commercial plates, multi-pass evidence corroboration for visual confusions (`O/0`, `I/1`, `B/8`, `S/5`, `Z/2`), strict non-zero Indian RTO/BH format validation, multi-frame consensus, and preservation of both original `raw_text` and validated `normalized_text`.
-- **Duplicate Cooldown & Offline Audio (`src/duplicate_filter.py`, `src/audio.py`):** Suppresses repeat events within a configurable cooldown window and speaks confirmed plates offline on Windows 11 via a dedicated `pyttsx3` SAPI5 worker thread, spelling characters individually (`"Bus K A 0 1 F A 1 7 6 2"`).
-- **Privacy-Preserving SQLite History (`src/database.py`):** Logs validated plates, timestamps, masked source metadata, and confidence scores using parameterized SQL queries in `data/transit_detect.db` without storing raw video frames or face data.
+- **Duplicate Cooldown & Offline / Browser Audio (`src/duplicate_filter.py`, `src/audio.py`, `src/cloud_utils.py`):** Suppresses repeat events within a configurable cooldown window and speaks confirmed plates character-by-character (`"Bus K A 0 1 F A 1 7 6 2"`) offline on Windows 11 via `pyttsx3` SAPI5 or in the visitor's browser via the **Web Speech API** in Streamlit Community Cloud mode.
+- **Privacy-Preserving SQLite History (`src/database.py`, `src/cloud_utils.py`):** Logs validated plates, timestamps, masked source metadata, and confidence scores using parameterized SQL queries in `data/transit_detect.db` locally—or in isolated per-visitor ephemeral session databases on Streamlit Cloud—without storing raw video frames or face data.
 - **Interactive Streamlit Dashboard (`app.py`, `src/dashboard_utils.py`):** Navy/Cyan/White six-page UI (**Overview**, **Live Detection**, **Upload Media**, **Detection History**, **Analytics & Performance**, and **About & Workflow**) with Start/Stop lifecycle cleanup, search/date filters, record deletion, retention pruning, CSV export, and real FPS/latency metrics.
 
 ---
@@ -114,6 +127,7 @@ Transit-Detect-AI/
 │   ├── __init__.py
 │   ├── audio.py               # Non-blocking pyttsx3 offline TTS worker & character-spelled speech
 │   ├── camera.py              # OpenCV capture, source validation, URL masking & preview fitting
+│   ├── cloud_utils.py         # Cloud mode detection, SHA256 weight caching, session DBs & Web Speech TTS
 │   ├── dashboard_utils.py     # Shared pipeline runner, overview KPIs, analytics & CSV serializer
 │   ├── database.py            # Parameterized SQLite persistence, search, date filter & pruning
 │   ├── detector.py            # YOLOv8n bus detector wrapper & frame annotation
@@ -122,16 +136,17 @@ Transit-Detect-AI/
 │   ├── performance.py         # Real rolling FPS, per-stage latency tracker & video HUD overlay
 │   ├── plate_detector.py      # ONNX YOLOv9 plate detector with multi-scale/yellow fallback & NMS
 │   └── validator.py           # Indian RTO/BH format rules, evidence resolution & multi-frame tracker
-├── tests/                     # 10 pytest suites (85 mocked unit & UI tests)
+├── tests/                     # 11 pytest suites (92 mocked unit & UI tests)
 ├── .env.example               # Environment variable template (copy to .env locally; never commit)
 ├── .gitignore                 # Excludes .venv, data/, DBs, media, weights, secrets, temp & images
-├── app.py                     # 6-page Streamlit web dashboard
+├── app.py                     # 6-page Streamlit web dashboard (Windows local & Cloud Demo ready)
 ├── config.py                  # Centralized dataclasses & environment loading
 ├── main.py                    # Multi-phase CLI entry point & SQLite history CLI
+├── packages.txt               # Linux Debian system libraries for OpenCV/ONNX on Streamlit Cloud
 ├── PROGRESS.md                # Phase-by-phase verified engineering & benchmark log
 ├── PROJECT_SPEC.md            # System architecture specification & phase roadmap
 ├── README.md
-└── requirements.txt           # Pinned verified .venv dependencies
+└── requirements.txt           # Pinned dependencies with win32 markers for cross-platform installs
 ```
 
 ---
@@ -225,6 +240,23 @@ Press **`Q`** inside the preview window to stop and release the camera cleanly.
 
 ---
 
+## Deploying to Streamlit Community Cloud
+
+1. Push your repository to GitHub (ensuring `requirements.txt`, `packages.txt`, `.streamlit/config.toml`, `app.py`, and `src/cloud_utils.py` are committed, while `data/` and `models/*.pt` / `models/*.onnx` remain excluded via `.gitignore`).
+2. Sign in to [Streamlit Community Cloud](https://share.streamlit.io/) with your GitHub account and click **Create app** (**Deploy a public app from GitHub**).
+3. Configure deployment settings:
+   - **Repository:** `<your-github-username>/transit-detect-ai-project`
+   - **Branch:** `main`
+   - **Main file path:** `app.py`
+   - **Advanced settings -> Python version:** **`3.11`**
+4. Click **Deploy!**
+   - `packages.txt` automatically installs `libgl1`, `libglib2.0-0`, and `libgomp1` for headless OpenCV and ONNX Runtime.
+   - `requirements.txt` automatically skips Windows-only `comtypes` / `pywin32` / `pypiwin32` markers on Linux.
+   - On first inference, `ensure_model_weights()` automatically downloads and SHA256-verifies `yolov8n.pt` and `yolo-v9-t-384-license-plates-end2end.onnx` from their official GitHub releases and caches them inside `@st.cache_resource`.
+5. Once live, copy the `https://<your-app-name>.streamlit.app` URL into the **Live Demo** section above and your resume.
+
+---
+
 ## Screenshots
 
 See [`screenshots/README.md`](screenshots/README.md) for the list of 6 recommended portfolio screenshots to capture from your local dashboard/CLI and privacy steps to review before adding images.
@@ -239,9 +271,9 @@ All automated checks and CPU measurements below were observed directly on **Inte
 ```cmd
 .venv\Scripts\python.exe -m pytest -v -W default
 ```
-- **Test Results:** **`85 passed in 3.21s`**, `0` failures, `0` skipped, `0` warnings across all 10 modules (`test_audio.py`, `test_camera.py`, `test_dashboard_utils.py`, `test_database.py`, `test_detector.py`, `test_duplicate_filter.py`, `test_ocr_engine.py`, `test_performance.py`, `test_plate_detector.py`, `test_validator.py`). Hardware devices and weights are mocked so CI runs deterministically offline.
-- **Syntax & Dependencies:** `py_compile` compiled all `24` Python files cleanly; `pip check` reported `No broken requirements found.`
-- **GitHub Actions CI (`.github/workflows/ci.yml`):** Configured for `windows-latest` + `Python 3.11.9` running `pip install -r requirements.txt`, `pip check`, `py_compile`, and `pytest -v -W default` with `YOLO_CONFIG_DIR` isolated to runner temp.
+- **Test Results:** **`92 passed`** (observed locally on `.venv`), `0` failures, `0` skipped, `0` warnings across all 11 modules (`test_audio.py`, `test_camera.py`, `test_cloud_utils.py`, `test_dashboard_utils.py`, `test_database.py`, `test_detector.py`, `test_duplicate_filter.py`, `test_ocr_engine.py`, `test_performance.py`, `test_plate_detector.py`, `test_validator.py`). Hardware devices and weights are mocked so CI runs deterministically offline.
+- **Syntax & Dependencies:** `py_compile` compiled all `26` Python files cleanly; `pip check` reported `No broken requirements found.`
+- **GitHub Actions CI (`.github/workflows/ci.yml`):** Configured for both **`windows-latest`** and **`ubuntu-latest`** (using `packages.txt` + `Python 3.11.9`) running `pip install -r requirements.txt`, `pip check`, `py_compile`, and `pytest -v -W default` with `YOLO_CONFIG_DIR` isolated to runner temp.
 
 ### Measured Public Image Verification Results
 
@@ -277,6 +309,7 @@ All automated checks and CPU measurements below were observed directly on **Inte
 ## Known Limitations
 
 - **Untested Physical Field & Camera Hardware:** External USB cameras, physical RTSP/HTTP IP cameras, and live roadside bus-stop deployments have been verified via unit tests, mocked `cv2.VideoCapture` feeds, and error-path tests — **not** on physical USB/IP hardware or at live bus stops.
+- **Streamlit Community Cloud Free-Tier Constraints:** On free-tier Linux containers, visitor SQLite history is stored per session in temporary storage (resetting on container restart), uploaded video clips are capped (`35 MB` / `300` frames in Cloud mode), browser voice relies on visitor browser Web Speech API support, and browser live input uses snapshot capture (`st.camera_input`). Continuous hardware `cv2.VideoCapture(0)` streaming requires running locally.
 - **CPU Throughput vs. Difficult Plates:** Clear plates run fast on CPU (`~10.0 FPS` on `1280x720` video), whereas missed primary plate frames trigger multi-scale tiling and multi-pass OCR retries (`~3.19 FPS` on worst-case side-view `london_bus_sample.webm`, `~844 ms` OCR latency on foreshortened `indian_bus_mumbai.jpg`).
 - **Extreme Oblique / Non-Latin Plates:** Heavily weathered/angled plates falling below the confidence floor (`indian_bus_dtc_ac.jpg` at `0.67`) and non-Latin scripts (Devanagari on `indian_bus_mumbai.jpg`) remain rejected per the zero-guessing policy.
 
