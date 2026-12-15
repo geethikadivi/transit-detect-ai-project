@@ -273,7 +273,7 @@ All automated checks and CPU measurements below were observed directly on **Inte
 ```
 - **Test Results:** **`92 passed`** (observed locally on `.venv`), `0` failures, `0` skipped, `0` warnings across all 11 modules (`test_audio.py`, `test_camera.py`, `test_cloud_utils.py`, `test_dashboard_utils.py`, `test_database.py`, `test_detector.py`, `test_duplicate_filter.py`, `test_ocr_engine.py`, `test_performance.py`, `test_plate_detector.py`, `test_validator.py`). Hardware devices and weights are mocked so CI runs deterministically offline.
 - **Syntax & Dependencies:** `py_compile` compiled all `26` Python files cleanly; `pip check` reported `No broken requirements found.`
-- **GitHub Actions CI (`.github/workflows/ci.yml`):** Configured for both **`windows-latest`** and **`ubuntu-latest`** (using `packages.txt` + `Python 3.11.9`) running `pip install -r requirements.txt`, `pip check`, `py_compile`, and `pytest -v -W default` with `YOLO_CONFIG_DIR` isolated to runner temp.
+- **GitHub Actions CI (`.github/workflows/ci.yml`):** Configured for both **`windows-latest`** (`Python 3.11.9`) and **`ubuntu-24.04`** (`Python 3.11` + `packages.txt`) running `pip install -r requirements.txt`, `pip check`, `py_compile`, and `pytest -v -W default` with `YOLO_CONFIG_DIR` isolated to runner temp.
 
 ### Measured Public Image Verification Results
 
